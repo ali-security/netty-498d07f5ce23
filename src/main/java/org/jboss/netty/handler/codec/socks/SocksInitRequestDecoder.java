@@ -36,7 +36,7 @@ public class SocksInitRequestDecoder extends ReplayingDecoder<SocksInitRequestDe
 
     private final List<SocksMessage.AuthScheme> authSchemes = new ArrayList<SocksMessage.AuthScheme>();
     private SocksMessage.ProtocolVersion version;
-    private byte authSchemeNum;
+    private int authSchemeNum;
     private SocksRequest msg = SocksCommonUtils.UNKNOWN_SOCKS_REQUEST;
 
     public SocksInitRequestDecoder() {
@@ -56,7 +56,12 @@ public class SocksInitRequestDecoder extends ReplayingDecoder<SocksInitRequestDe
             }
             case READ_AUTH_SCHEMES: {
                 authSchemes.clear();
-                authSchemeNum = buffer.readByte();
+                authSchemeNum = buffer.readUnsignedByte();
+                if (authSchemeNum == 0) {
+                    // RFC 1928 section 3 requires NMETHODS to be at least 1.
+                    msg = SocksCommonUtils.UNKNOWN_SOCKS_REQUEST;
+                    break;
+                }
                 for (int i = 0; i < authSchemeNum; i++) {
                     authSchemes.add(SocksMessage.AuthScheme.fromByte(buffer.readByte()));
                 }
