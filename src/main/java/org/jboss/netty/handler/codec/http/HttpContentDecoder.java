@@ -31,8 +31,11 @@ import org.jboss.netty.handler.codec.embedder.DecoderEmbedder;
  * {@link DecoderEmbedder}, which is created by {@link #newContentDecoder(String)}.
  * Once decoding is finished, the value of the <tt>'Content-Encoding'</tt>
  * header is set to the target content encoding, as returned by {@link #getTargetContentEncoding(String)}.
- * Also, the <tt>'Content-Length'</tt> header is updated to the length of the
- * decoded content.  If the content encoding of the original is not supported
+ * The decoded content is always forwarded as {@link HttpChunk}s: a non-chunked
+ * message is turned into a chunked one, its <tt>'Content-Length'</tt> header is
+ * removed and <tt>'Transfer-Encoding: chunked'</tt> is set.  Place an
+ * {@link HttpChunkAggregator} after this handler to receive the whole decoded
+ * content in one message.  If the content encoding of the original is not supported
  * by the decoder, {@link #newContentDecoder(String)} should return {@code null}
  * so that no decoding occurs (i.e. pass-through).
  * <p>
@@ -77,6 +80,7 @@ public abstract class HttpContentDecoder extends SimpleChannelUpstreamHandler
 
             boolean hasContent = m.isChunked() || m.getContent().readable();
             if (hasContent && (decoder = newContentDecoder(contentEncoding)) != null) {
+                decoder.getPipeline().addBefore("SINK", "forwarder", new ChunkForwarder(ctx));
                 // Decode the content and remove or replace the existing headers
                 // so that the message looks like a decoded message.
                 String targetContentEncoding = getTargetContentEncoding(contentEncoding);
@@ -89,18 +93,21 @@ public abstract class HttpContentDecoder extends SimpleChannelUpstreamHandler
                 }
 
                 if (!m.isChunked()) {
+                    // Do not gather the decoded content into the message: send the headers
+                    // on their own and stream each decoded buffer as an HttpChunk, so a small
+                    // compressed body cannot be inflated into memory as a whole.
                     ChannelBuffer content = m.getContent();
-                    // Decode the content
-                    content = ChannelBuffers.wrappedBuffer(
-                            decode(content), finishDecode());
+                    m.setChunked(true);
+                    m.removeHeader(HttpHeaders.Names.CONTENT_LENGTH);
+                    m.setHeader(HttpHeaders.Names.TRANSFER_ENCODING, HttpHeaders.Values.CHUNKED);
+                    ctx.sendUpstream(e);
 
-                    // Replace the content.
-                    m.setContent(content);
-                    if (m.containsHeader(HttpHeaders.Names.CONTENT_LENGTH)) {
-                        m.setHeader(
-                                HttpHeaders.Names.CONTENT_LENGTH,
-                                Integer.toString(content.readableBytes()));
+                    ChannelBuffer remaining = ChannelBuffers.wrappedBuffer(decode(content), finishDecode());
+                    if (remaining.readable()) {
+                        Channels.fireMessageReceived(ctx, new DefaultHttpChunk(remaining), e.getRemoteAddress());
                     }
+                    Channels.fireMessageReceived(ctx, HttpChunk.LAST_CHUNK, e.getRemoteAddress());
+                    return;
                 }
             }
 
@@ -171,6 +178,7 @@ public abstract class HttpContentDecoder extends SimpleChannelUpstreamHandler
     }
 
     private ChannelBuffer decode(ChannelBuffer buf) {
+        DecoderEmbedder<ChannelBuffer> decoder = this.decoder;
         decoder.offer(buf);
         return ChannelBuffers.wrappedBuffer(decoder.pollAll(new ChannelBuffer[decoder.size()]));
     }
@@ -204,5 +212,22 @@ public abstract class HttpContentDecoder extends SimpleChannelUpstreamHandler
 
     public void afterRemove(ChannelHandlerContext ctx) throws Exception {
         finishDecode();
+    }
+
+    private static final class ChunkForwarder extends SimpleChannelUpstreamHandler {
+
+        private final ChannelHandlerContext ctx;
+
+        ChunkForwarder(ChannelHandlerContext ctx) {
+            this.ctx = ctx;
+        }
+
+        @Override
+        public void messageReceived(ChannelHandlerContext embedderCtx, MessageEvent e) {
+            ChannelBuffer content = (ChannelBuffer) e.getMessage();
+            if (content.readable()) {
+                Channels.fireMessageReceived(ctx, new DefaultHttpChunk(content));
+            }
+        }
     }
 }
