@@ -28,7 +28,9 @@ import org.jboss.netty.handler.codec.http.multipart.HttpPostBodyUtil.TransferEnc
 import org.jboss.netty.util.internal.CaseIgnoringComparator;
 import org.jboss.netty.util.internal.StringUtil;
 
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
 import java.nio.charset.Charset;
@@ -45,6 +47,11 @@ public class HttpPostRequestDecoder {
     static final int DEFAULT_MAX_FIELDS = 1024;
 
     static final int DEFAULT_MAX_BUFFERED_BYTES = 1048576;
+
+    /**
+     * Size of the chunks in which attribute content that is not held in memory is read back for decoding.
+     */
+    private static final int DECODE_CHUNK_SIZE = 8192;
 
     /**
      * Factory used to create InterfaceHttpData
@@ -137,6 +144,11 @@ public class HttpPostRequestDecoder {
      * The current Attribute that is currently in decode process
      */
     private Attribute currentAttribute;
+
+    /**
+     * Whether the content of {@link #currentAttribute} received so far contains anything that needs url-decoding
+     */
+    private boolean currentAttributeNeedsDecoding;
 
     /**
     *
@@ -513,6 +525,7 @@ public class HttpPostRequestDecoder {
                                 undecodedChunk.toString(firstpos, equalpos - firstpos, charset),
                                 charset);
                         currentAttribute = factory.createAttribute(request, key);
+                        currentAttributeNeedsDecoding = false;
                         firstpos = currentpos;
                     } else if (read == '&') { // special empty FIELD
                         currentStatus = MultiPartStatus.DISPOSITION;
@@ -582,7 +595,7 @@ public class HttpPostRequestDecoder {
             if (contRead && currentAttribute != null) {
                 // reset index except if to continue in case of FIELD status
                 if (currentStatus == MultiPartStatus.FIELD) {
-                    currentAttribute.addContent(
+                    addCurrentAttributeContent(
                             undecodedChunk.slice(firstpos, currentpos - firstpos),
                             false);
                     firstpos = currentpos;
@@ -639,6 +652,7 @@ public class HttpPostRequestDecoder {
                                 undecodedChunk.toString(firstpos, equalpos - firstpos, charset),
                                 charset);
                         currentAttribute = factory.createAttribute(request, key);
+                        currentAttributeNeedsDecoding = false;
                         firstpos = currentpos;
                     } else if (read == '&') { // special empty FIELD
                         currentStatus = MultiPartStatus.DISPOSITION;
@@ -717,7 +731,7 @@ public class HttpPostRequestDecoder {
             if (contRead && currentAttribute != null) {
                 // reset index except if to continue in case of FIELD status
                 if (currentStatus == MultiPartStatus.FIELD) {
-                    currentAttribute.addContent(
+                    addCurrentAttributeContent(
                             undecodedChunk.slice(firstpos, currentpos - firstpos),
                             false);
                     firstpos = currentpos;
@@ -737,14 +751,158 @@ public class HttpPostRequestDecoder {
         }
     }
 
+    private void addCurrentAttributeContent(ChannelBuffer buffer, boolean last) throws IOException {
+        if (!currentAttributeNeedsDecoding && containsUrlEncodedByte(buffer)) {
+            currentAttributeNeedsDecoding = true;
+        }
+        currentAttribute.addContent(buffer, last);
+    }
+
+    private static boolean containsUrlEncodedByte(ChannelBuffer buffer) {
+        int end = buffer.writerIndex();
+        for (int i = buffer.readerIndex(); i < end; i ++) {
+            byte b = buffer.getByte(i);
+            if (b == '%' || b == '+') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void setFinalBuffer(ChannelBuffer buffer) throws ErrorDataDecoderException, IOException {
-        currentAttribute.addContent(buffer, true);
-        String value = decodeAttribute(
-                currentAttribute.getChannelBuffer().toString(charset),
-                charset);
-        currentAttribute.setValue(value);
+        addCurrentAttributeContent(buffer, true);
+        if (currentAttribute.isInMemory()) {
+            String value = decodeAttribute(
+                    currentAttribute.getChannelBuffer().toString(charset),
+                    charset);
+            currentAttribute.setValue(value);
+        } else if (currentAttributeNeedsDecoding) {
+            // The content was written to disk and may be arbitrarily large, do not load it onto the heap.
+            decodeAttributeFromDisk(currentAttribute);
+        }
         addHttpData(currentAttribute);
         currentAttribute = null;
+    }
+
+    /**
+     * Decode the content of a completed {@link Attribute} that is not held in memory, without loading it onto the
+     * heap. The content is read back in chunks of {@link #DECODE_CHUNK_SIZE} bytes, and the decoded chunks are
+     * written to a temporary {@link Attribute} created by the {@link #factory}. The decoded content is then copied
+     * back into the given attribute, so that it stays the same object as the one that was being received.
+     */
+    private void decodeAttributeFromDisk(Attribute attribute) throws ErrorDataDecoderException, IOException {
+        // The temporary attribute stays registered with the factory, which releases it when the request is cleaned
+        // up. Its storage is deleted at the end of this method. It is not removed from the factory here, because
+        // factories may remove by equals(), and attributes with the same name are equal.
+        Attribute decoded = factory.createAttribute(request, attribute.getName());
+        try {
+            UrlDecoder urlDecode = new UrlDecoder();
+            long offset = 0;
+            InputStream in = new FileInputStream(attribute.getFile());
+            try {
+                byte[] bytes = new byte[DECODE_CHUNK_SIZE];
+                int length;
+                while ((length = in.read(bytes)) != -1) {
+                    ChannelBuffer decodedChunk = ChannelBuffers.buffer(length);
+                    int idx = urlDecode.decode(bytes, length, decodedChunk);
+                    if (idx != -1) { // invalid hex byte
+                        throw invalidHexByte(offset + idx - (urlDecode.nextEscapedIdx - 1), attribute);
+                    }
+                    offset += length;
+                    decoded.addContent(decodedChunk, false);
+                }
+            } finally {
+                in.close();
+            }
+            if (urlDecode.nextEscapedIdx != 0) { // incomplete hex byte
+                throw invalidHexByte(offset - urlDecode.nextEscapedIdx, attribute);
+            }
+            decoded.addContent(ChannelBuffers.EMPTY_BUFFER, true);
+
+            // Replace the undecoded content with the decoded content. Delete the storage first, so that the
+            // decoded content is written to a fresh temporary file instead of the undecoded file being recreated.
+            attribute.delete();
+            attribute.setContent(ChannelBuffers.EMPTY_BUFFER);
+            if (decoded.isInMemory()) {
+                attribute.addContent(decoded.getChannelBuffer(), false);
+            } else {
+                in = new FileInputStream(decoded.getFile());
+                try {
+                    byte[] bytes = new byte[DECODE_CHUNK_SIZE];
+                    int length;
+                    while ((length = in.read(bytes)) != -1) {
+                        attribute.addContent(ChannelBuffers.wrappedBuffer(bytes, 0, length), false);
+                    }
+                } finally {
+                    in.close();
+                }
+            }
+            attribute.addContent(ChannelBuffers.EMPTY_BUFFER, true);
+        } finally {
+            decoded.delete();
+        }
+    }
+
+    private static ErrorDataDecoderException invalidHexByte(long idx, Attribute attribute) {
+        // Do not include the value in the message, it may be arbitrarily large
+        return new ErrorDataDecoderException(
+                String.format("Invalid hex byte at index '%d' in attribute: '%s'", idx, attribute.getName()));
+    }
+
+    /**
+     * Percent-decodes url-encoded content chunk by chunk. It keeps the state of an escape that is split across
+     * chunks.
+     */
+    private static final class UrlDecoder {
+
+        private int nextEscapedIdx;
+        private byte hiByte;
+
+        /**
+         * Decode the first {@code length} bytes of {@code bytes} into {@code output}.
+         *
+         * @return the index of the byte that completes an invalid escape, or {@code -1}
+         */
+        int decode(byte[] bytes, int length, ChannelBuffer output) {
+            for (int i = 0; i < length; i ++) {
+                byte value = bytes[i];
+                if (nextEscapedIdx != 0) {
+                    if (nextEscapedIdx == 1) {
+                        hiByte = value;
+                        ++nextEscapedIdx;
+                    } else {
+                        int hi = decodeHexNibble(hiByte);
+                        int lo = decodeHexNibble(value);
+                        if (hi == -1 || lo == -1) {
+                            ++nextEscapedIdx;
+                            return i;
+                        }
+                        output.writeByte((hi << 4) + lo);
+                        nextEscapedIdx = 0;
+                    }
+                } else if (value == '%') {
+                    nextEscapedIdx = 1;
+                } else if (value == '+') {
+                    output.writeByte(' ');
+                } else {
+                    output.writeByte(value);
+                }
+            }
+            return -1;
+        }
+
+        private static int decodeHexNibble(byte b) {
+            if (b >= '0' && b <= '9') {
+                return b - '0';
+            }
+            if (b >= 'a' && b <= 'f') {
+                return b - 'a' + 10;
+            }
+            if (b >= 'A' && b <= 'F') {
+                return b - 'A' + 10;
+            }
+            return -1;
+        }
     }
 
     /**
