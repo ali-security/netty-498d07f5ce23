@@ -177,4 +177,56 @@ public class DiskFileUploadTest {
             }
         }
     }
+
+    @Test
+    public void testContentTypeCannotContainIllegalCharacters() {
+        byte[] illegalChars = {
+                0x00,
+                HttpConstants.CR,
+                HttpConstants.LF,
+                0x19,
+                HttpConstants.DEL
+        };
+        for (byte illegal : illegalChars) {
+            assertIllegalContentType((char) illegal + "text/plain");
+            assertIllegalContentType("text/plain" + (char) illegal + " charset=\"us-ascii\"");
+            assertIllegalContentType("text/plain" + (char) illegal);
+        }
+    }
+
+    @Test
+    public void testContentTypeCannotStartWithSpaceOrTabCharacter() {
+        assertIllegalContentType(" text/plain");
+        assertIllegalContentType("\ttext/plain");
+    }
+
+    @Test
+    public void testContentTypeAllowsWhitespaceQuotesAndObsText() {
+        assertValidContentType("text/plain; charset=\"us-ascii\"");
+        assertValidContentType("text/plain;\tcharset=us-ascii");
+        assertValidContentType("text/plain; name=\"\u00e9\"");
+        assertValidContentType("t/p;");
+        assertValidContentType("t/p; ");
+        assertValidContentType("t/p");
+    }
+
+    private static void assertIllegalContentType(String contentType) {
+        try {
+            new DiskFileUpload("f", "f.txt", contentType, null, null, 0);
+            fail(contentType);
+        } catch (IllegalArgumentException e) {
+            assertTrue(e.getMessage().contains("Illegal Content-Type character"));
+        }
+        try {
+            new MemoryFileUpload("f", "f.txt", contentType, null, null, 0);
+            fail(contentType);
+        } catch (IllegalArgumentException e) {
+            assertTrue(e.getMessage().contains("Illegal Content-Type character"));
+        }
+    }
+
+    private static void assertValidContentType(String contentType) {
+        assertEquals(contentType, new DiskFileUpload("f", "f.txt", contentType, null, null, 0).getContentType());
+        assertEquals(contentType, new MemoryFileUpload("f", "f.txt", contentType, null, null, 0).getContentType());
+    }
 }

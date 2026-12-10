@@ -85,10 +85,7 @@ public class MemoryFileUpload extends AbstractMemoryHttpData implements FileUplo
     }
 
     public void setContentType(String contentType) {
-        if (contentType == null) {
-            throw new NullPointerException("contentType");
-        }
-        this.contentType = contentType;
+        this.contentType = HttpPostBodyUtil.validateContentTypeForMultiPart(contentType);
     }
 
     public String getContentType() {

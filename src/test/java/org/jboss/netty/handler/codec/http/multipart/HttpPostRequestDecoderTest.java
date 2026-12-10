@@ -233,4 +233,38 @@ public class HttpPostRequestDecoderTest {
         FileUpload upload = (FileUpload) decoder.getBodyHttpData("file");
         assertEquals("dirfile  \u00F7.txt", upload.getFilename());
     }
+
+    @Test
+    public void testMultipartContentTypeMustBeSanitizedIfItContainsIllegalCharacters() throws Exception {
+        // HttpConstants.CR and HttpConstants.LF are not tested because the part-header line reader treats
+        // them as line terminators, so they never reach the Content-Type value.
+        final char[] illegalChars = { 0x00, 0x19, 0x7F };
+        for (char illegal : illegalChars) {
+            final String boundary = "861fbeab-cd20-470c-9609-d40a0f704466";
+            final String body =
+                    "--" + boundary + "\r\n" +
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"x.txt\"\r\n" +
+                    "Content-Type: text/pl" + illegal + "ain\r\n" +
+                    "\r\n" +
+                    "x\r\n" +
+                    "--" + boundary + "--\r\n";
+
+            final DefaultHttpRequest req = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/upload");
+            req.setHeader(HttpHeaders.Names.CONTENT_TYPE, "multipart/form-data; boundary=" + boundary);
+            req.setContent(ChannelBuffers.copiedBuffer(body, CharsetUtil.ISO_8859_1));
+
+            final HttpPostRequestDecoder decoder =
+                    new HttpPostRequestDecoder(new DefaultHttpDataFactory(false), req);
+            try {
+                assertTrue(decoder.hasNext());
+                InterfaceHttpData data = decoder.next();
+                assertEquals(InterfaceHttpData.HttpDataType.FileUpload, data.getHttpDataType());
+                FileUpload upload = (FileUpload) data;
+                assertEquals("0x" + Integer.toHexString(illegal),
+                        HttpPostBodyUtil.DEFAULT_BINARY_CONTENT_TYPE, upload.getContentType());
+            } finally {
+                decoder.cleanFiles();
+            }
+        }
+    }
 }
