@@ -16,13 +16,19 @@
 package org.jboss.netty.handler.codec.spdy;
 
 import org.jboss.netty.buffer.ChannelBuffers;
+import org.jboss.netty.handler.codec.embedder.CodecEmbedderException;
 import org.jboss.netty.handler.codec.embedder.DecoderEmbedder;
+import org.jboss.netty.handler.codec.frame.TooLongFrameException;
+import org.jboss.netty.handler.codec.http.HttpMessage;
 import org.jboss.netty.handler.codec.http.HttpHeaders;
 import org.jboss.netty.handler.codec.http.HttpMethod;
 import org.jboss.netty.handler.codec.http.HttpRequest;
 import org.jboss.netty.handler.codec.http.HttpVersion;
 import org.jboss.netty.util.CharsetUtil;
 import org.junit.Test;
+
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.junit.Assert.*;
 
@@ -92,6 +98,65 @@ public class SpdyHttpDecoderTest {
         assertEquals("abc", request.getContent().toString(CharsetUtil.US_ASCII));
         assertEquals(1, request.getHeaders(HttpHeaders.Names.CONTENT_LENGTH).size());
         assertEquals(3, HttpHeaders.getContentLength(request, -1));
+        assertFalse(embedder.finish());
+    }
+
+    /**
+     * A non-final SYN_STREAM buffers a request while its body/trailers arrive later. Prior to the
+     * fix, an attacker could keep the stream open and send an unbounded number of non-final HEADERS
+     * frames, each appended verbatim to the buffered message with no cumulative cap, exhausting the
+     * heap. The decoder must bound the total accumulated header size.
+     */
+    @Test
+    public void testUnboundedHeaderAccumulationIsRejected() {
+        int maxHeadersSize = 8192;
+        int maxContentLength = 8192;
+        Map<Integer, HttpMessage> messageMap = new HashMap<Integer, HttpMessage>();
+        DecoderEmbedder<Object> embedder = new DecoderEmbedder<Object>(
+                new SpdyHttpDecoder(SPDY_VERSION, maxHeadersSize, maxContentLength, messageMap));
+
+        embedder.offer(newRequestFrame(false));
+        assertNull(embedder.poll());
+        assertTrue(messageMap.containsKey(STREAM_ID));
+
+        try {
+            for (int frame = 0; frame < 1000; frame++) {
+                SpdyHeadersFrame headers = new DefaultSpdyHeadersFrame(STREAM_ID);
+                headers.setLast(false);
+                for (int i = 0; i < 100; i++) {
+                    headers.addHeader("x-pad-" + frame + '-' + i, "v");
+                }
+                embedder.offer(headers);
+            }
+            fail("expected TooLongFrameException");
+        } catch (CodecEmbedderException e) {
+            assertTrue(e.getCause() instanceof TooLongFrameException);
+        }
+
+        // The buffered message must be removed once the cumulative header
+        // size guard trips, instead of being retained for the lifetime of the connection.
+        assertFalse(messageMap.containsKey(STREAM_ID));
+    }
+
+    @Test
+    public void testHeadersWithinLimitAreAccepted() {
+        int maxHeadersSize = 8192;
+        int maxContentLength = 8192;
+        DecoderEmbedder<Object> embedder = new DecoderEmbedder<Object>(
+                new SpdyHttpDecoder(SPDY_VERSION, maxHeadersSize, maxContentLength,
+                        new HashMap<Integer, HttpMessage>()));
+
+        embedder.offer(newRequestFrame(false));
+        assertNull(embedder.poll());
+
+        SpdyHeadersFrame headers = new DefaultSpdyHeadersFrame(STREAM_ID);
+        headers.setLast(true);
+        headers.addHeader("x-small", "value");
+        embedder.offer(headers);
+
+        Object decoded = embedder.poll();
+        assertTrue(decoded instanceof HttpRequest);
+        assertEquals("value", ((HttpRequest) decoded).getHeader("x-small"));
         assertFalse(embedder.finish());
     }
 

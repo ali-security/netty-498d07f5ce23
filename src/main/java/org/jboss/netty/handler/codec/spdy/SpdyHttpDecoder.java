@@ -43,9 +43,13 @@ import org.jboss.netty.handler.codec.oneone.OneToOneDecoder;
  */
 public class SpdyHttpDecoder extends OneToOneDecoder {
 
+    // Same default as SpdyFrameCodec's maxHeaderSize.
+    private static final int DEFAULT_MAX_HEADER_SIZE = 16384;
     private final int spdyVersion;
+    private final int maxHeaderSize;
     private final int maxContentLength;
     private final Map<Integer, HttpMessage> messageMap;
+    private final Map<Integer, Long> headerSizeMap = new HashMap<Integer, Long>();
 
     /**
      * Creates a new instance.
@@ -69,15 +73,36 @@ public class SpdyHttpDecoder extends OneToOneDecoder {
      * @param messageMap the {@link Map} used to hold partially received messages.
      */
     protected SpdyHttpDecoder(int version, int maxContentLength, Map<Integer, HttpMessage> messageMap) {
+        this(version, DEFAULT_MAX_HEADER_SIZE, maxContentLength, messageMap);
+    }
+
+    /**
+     * Creates a new instance with the specified parameters.
+     *
+     * @param version the protocol version
+     * @param maxHeaderSize the maximum length of all headers.  If the sum of the length of each
+     *        header exceeds this value, a {@link TooLongFrameException} will be raised.
+     * @param maxContentLength the maximum length of the message content.
+     *        If the length of the message content exceeds this value,
+     *        a {@link TooLongFrameException} will be raised.
+     * @param messageMap the {@link Map} used to hold partially received messages.
+     */
+    protected SpdyHttpDecoder(int version, int maxHeaderSize, int maxContentLength,
+                              Map<Integer, HttpMessage> messageMap) {
         if (version < SPDY_MIN_VERSION || version > SPDY_MAX_VERSION) {
             throw new IllegalArgumentException(
                     "unsupported version: " + version);
+        }
+        if (maxHeaderSize <= 0) {
+            throw new IllegalArgumentException(
+                    "maxHeaderSize must be a positive integer: " + maxHeaderSize);
         }
         if (maxContentLength <= 0) {
             throw new IllegalArgumentException(
                     "maxContentLength must be a positive integer: " + maxContentLength);
         }
         spdyVersion = version;
+        this.maxHeaderSize = maxHeaderSize;
         this.maxContentLength = maxContentLength;
         this.messageMap = messageMap;
     }
@@ -91,6 +116,7 @@ public class SpdyHttpDecoder extends OneToOneDecoder {
     }
 
     protected HttpMessage removeMessage(int streamId) {
+        headerSizeMap.remove(streamId);
         return messageMap.remove(streamId);
     }
 
@@ -248,9 +274,20 @@ public class SpdyHttpDecoder extends OneToOneDecoder {
 
             // Ignore trailers in a truncated HEADERS frame.
             if (!spdyHeadersFrame.isTruncated()) {
+                Long oldHeaderSize = headerSizeMap.get(streamId);
+                long headerSize = oldHeaderSize == null ? 0 : oldHeaderSize;
+
                 for (Map.Entry<String, String> e : spdyHeadersFrame.getHeaders()) {
+                    long entrySize = headerEntrySize(e.getKey(), e.getValue());
+                    if (headerSize > maxHeaderSize - entrySize) {
+                        removeMessage(streamId);
+                        throw new TooLongFrameException(
+                                "HTTP header size exceeded " + maxHeaderSize + " bytes.");
+                    }
+                    headerSize += entrySize;
                     httpMessage.addHeader(e.getKey(), e.getValue());
                 }
+                headerSizeMap.put(streamId, headerSize);
             }
 
             if (spdyHeadersFrame.isLast()) {
@@ -299,6 +336,11 @@ public class SpdyHttpDecoder extends OneToOneDecoder {
         }
 
         return null;
+    }
+
+    private static long headerEntrySize(String name, String value) {
+        // Account for the ": " separator between name and value on the wire.
+        return (long) name.length() + value.length() + 2;
     }
 
     private static HttpRequest createHttpRequest(int spdyVersion, SpdyHeadersFrame requestFrame)
