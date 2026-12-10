@@ -60,7 +60,11 @@ import org.jboss.netty.channel.Channels;
  */
 public class DelimiterBasedFrameDecoder extends FrameDecoder {
 
+    /** Size of the first window searched when more than one delimiter is configured. */
+    private static final int INITIAL_SCAN_WINDOW = 64;
+
     private final ChannelBuffer[] delimiters;
+    private final int maxDelimiterLength;
     private final int maxFrameLength;
     private final boolean stripDelimiter;
     private final boolean failFast;
@@ -68,6 +72,12 @@ public class DelimiterBasedFrameDecoder extends FrameDecoder {
     private int tooLongFrameLength;
     /** Set only when decoding with "\n" and "\r\n" as the delimiter.  */
     private final LineBasedFrameDecoder lineBasedDecoder;
+    /**
+     * Last scan position, relative to the reader index, at which no delimiter could be found.
+     * Resuming from this offset avoids rescanning the whole buffer from the reader index on
+     * every {@link #decode(ChannelHandlerContext, Channel, ChannelBuffer)} call.
+     */
+    private int scanOffset;
 
     /**
      * Creates a new instance.
@@ -178,13 +188,17 @@ public class DelimiterBasedFrameDecoder extends FrameDecoder {
         if (isLineBased(delimiters) && !isSubclass()) {
             lineBasedDecoder = new LineBasedFrameDecoder(maxFrameLength, stripDelimiter, failFast);
             this.delimiters = null;
+            this.maxDelimiterLength = 0;
         } else {
             this.delimiters = new ChannelBuffer[delimiters.length];
+            int maxDelimiterLength = 0;
             for (int i = 0; i < delimiters.length; i ++) {
                 ChannelBuffer d = delimiters[i];
                 validateDelimiter(d);
                 this.delimiters[i] = d.slice(d.readerIndex(), d.readableBytes());
+                maxDelimiterLength = Math.max(maxDelimiterLength, this.delimiters[i].readableBytes());
             }
+            this.maxDelimiterLength = maxDelimiterLength;
             lineBasedDecoder = null;
         }
         this.maxFrameLength = maxFrameLength;
@@ -224,15 +238,40 @@ public class DelimiterBasedFrameDecoder extends FrameDecoder {
         // Try all delimiters and choose the delimiter which yields the shortest frame.
         int minFrameLength = Integer.MAX_VALUE;
         ChannelBuffer minDelim = null;
-        for (ChannelBuffer delim: delimiters) {
-            int frameLength = indexOf(buffer, delim);
-            if (frameLength >= 0 && frameLength < minFrameLength) {
-                minFrameLength = frameLength;
-                minDelim = delim;
+        final int readableBytes = buffer.readableBytes();
+        // Searching every delimiter through the whole remaining buffer would cost O(readableBytes) per delimiter
+        // even if another delimiter matches right at the start, which is quadratic when many small frames are
+        // contained in one large buffer. With more than one delimiter we therefore search in windows that double in
+        // size, so the work done is bounded by the length of the frame we find rather than by the buffer size.
+        long window = delimiters.length == 1 ? readableBytes : Math.max(INITIAL_SCAN_WINDOW, maxDelimiterLength);
+        int from = scanOffset;
+        while (from < readableBytes) {
+            // Extend the region by maxDelimiterLength - 1 so a delimiter that starts inside the window but ends
+            // after it is still found.
+            int end = (int) Math.min(readableBytes, from + window + maxDelimiterLength - 1);
+            ChannelBuffer region = buffer.slice(buffer.readerIndex() + from, end - from);
+            for (ChannelBuffer delim: delimiters) {
+                int index = indexOf(region, delim);
+                if (index >= 0 && from + index < minFrameLength) {
+                    minFrameLength = from + index;
+                    minDelim = delim;
+                }
             }
+            if (minDelim != null && (end == readableBytes || minFrameLength < from + window)) {
+                // All matches that start before the current minimum are guaranteed to be inside the region.
+                break;
+            }
+            // Either nothing was found, or the only matches start in the overlap and another delimiter might
+            // match earlier. Continue with the next window, which will find those matches again.
+            minFrameLength = Integer.MAX_VALUE;
+            minDelim = null;
+            from = (int) Math.min(readableBytes, from + window);
+            window = Math.min(window << 1, Integer.MAX_VALUE);
         }
 
         if (minDelim != null) {
+            // A delimiter was found; the next decode() call starts scanning fresh data only.
+            scanOffset = 0;
             int minDelimLength = minDelim.capacity();
             ChannelBuffer frame;
 
@@ -266,23 +305,58 @@ public class DelimiterBasedFrameDecoder extends FrameDecoder {
 
             return frame;
         } else {
+            // The buffer may end with the first bytes of a delimiter whose remaining bytes were not received yet.
+            // They are neither counted as part of the frame nor discarded.
+            int frameBytes = readableBytes - partialDelimiterLength(buffer);
             if (!discardingTooLongFrame) {
-                if (buffer.readableBytes() > maxFrameLength) {
+                if (frameBytes > maxFrameLength) {
                     // Discard the content of the buffer until a delimiter is found.
-                    tooLongFrameLength = buffer.readableBytes();
-                    buffer.skipBytes(buffer.readableBytes());
+                    tooLongFrameLength = frameBytes;
+                    buffer.skipBytes(frameBytes);
                     discardingTooLongFrame = true;
+                    scanOffset = 0;
                     if (failFast) {
                         fail(ctx, tooLongFrameLength);
                     }
+                } else {
+                    // No delimiter found yet. Remember how far we've already scanned so the next
+                    // call doesn't rescan bytes that cannot possibly contain the start of a match.
+                    scanOffset = Math.max(0, readableBytes - maxDelimiterLength + 1);
                 }
             } else {
                 // Still discarding the buffer since a delimiter is not found.
-                tooLongFrameLength += buffer.readableBytes();
-                buffer.skipBytes(buffer.readableBytes());
+                tooLongFrameLength += frameBytes;
+                buffer.skipBytes(frameBytes);
+                scanOffset = 0;
             }
             return null;
         }
+    }
+
+    /**
+     * Returns the length of the longest suffix of the readable bytes that is the beginning of a delimiter.
+     */
+    private int partialDelimiterLength(ChannelBuffer buffer) {
+        int readableBytes = buffer.readableBytes();
+        int partialLength = 0;
+        for (ChannelBuffer delim: delimiters) {
+            for (int length = Math.min(delim.capacity() - 1, readableBytes); length > partialLength; length--) {
+                if (startsWith(buffer, buffer.writerIndex() - length, delim, length)) {
+                    partialLength = length;
+                    break;
+                }
+            }
+        }
+        return partialLength;
+    }
+
+    private static boolean startsWith(ChannelBuffer buffer, int index, ChannelBuffer delim, int length) {
+        for (int i = 0; i < length; i ++) {
+            if (buffer.getByte(index + i) != delim.getByte(i)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void fail(ChannelHandlerContext ctx, long frameLength) {
